@@ -3,6 +3,20 @@
 All notable changes to `@mithtech-medusa/plugin-erpnext`. Versions follow semver; `medusaRange` in
 `factory.extension.yaml` is the tested range, not a guess.
 
+## 0.7.3 — 2026-12-03
+
+Prices and stock when ERPNext events arrive together.
+
+- **An Item and its first price no longer make two price sets.** ERPNext saves both at once, so the Item webhook
+  and the Item Price webhook each found no price set and each made one. Stock and price writes for one Item now
+  take turns under Medusa's locking module. Use a shared provider (Redis or Postgres) when the server and the
+  worker are separate processes; the in-memory default covers one process only.
+- **One Item's error no longer ends the batch.** A variant with two price sets made the pull, the refresh and the
+  hourly reconcile stop with "Cannot create multiple links between 'product' and 'pricing'", and every Item after
+  it went unchecked. The Item is counted as failed and the rest are done.
+- **A variant already left with two price sets** is priced in the first one, and a price set that cannot be linked
+  is removed again. Delete the second set to clear it up.
+
 ## 0.7.2 — 2026-11-13
 
 Sync audit fixes: customers, cancellations and prices.

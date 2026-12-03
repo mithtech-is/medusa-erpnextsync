@@ -140,6 +140,7 @@ import {
     LINK_KEY,
 } from "./product-policy"
 import { effectiveItemTaxTemplate, planProductTaxRule, type ItemTaxRow } from "./item-gst"
+import { itemResult, priceSetIdOf, withItemLock } from "./item-writes"
 import { deliveryNoteOf, planDeliveryFulfilment, salesOrdersOf, DELIVERY_NOTE_DOCTYPE } from "./delivery"
 import { SALES_INVOICE_DOCTYPE, invoiceStatusOf, invoiceTotalOf, isDownloadable, salesOrdersBilled } from "./invoice-events"
 import { ROUNDING_REFERENCE, planCartRounding } from "./rounding"
@@ -5235,6 +5236,10 @@ class ErpnextModuleService extends MedusaService({
 
     /** Set the stocked quantity of the variant with this SKU at the location. */
     private async writeStockLevel(scope: any, sku: string, locationId: string, qty: number): Promise<any> {
+        return withItemLock(scope, sku, () => this.writeStockLevelLocked(scope, sku, locationId, qty))
+    }
+
+    private async writeStockLevelLocked(scope: any, sku: string, locationId: string, qty: number): Promise<any> {
         const variant = await this.variantForItem(scope, sku)
         if (!variant) return { ok: true, action: "skipped", reason: `no variant for Item ${sku}` }
         const inventory: any = scope.resolve(Modules.INVENTORY)
@@ -5274,16 +5279,26 @@ class ErpnextModuleService extends MedusaService({
 
     /** Set or remove the variant's base price in one currency. */
     private async applyVariantPrice(scope: any, plan: Exclude<PricePlan, { action: "skip" }>): Promise<any> {
+        return withItemLock(scope, plan.item_code, () => this.applyVariantPriceLocked(scope, plan))
+    }
+
+    private async applyVariantPriceLocked(scope: any, plan: Exclude<PricePlan, { action: "skip" }>): Promise<any> {
         const variant = await this.variantForItem(scope, plan.item_code)
         if (!variant) return { ok: true, action: "skipped", reason: `no variant for Item ${plan.item_code}` }
         const pricing: any = scope.resolve(Modules.PRICING)
-        let priceSetId: string | null = variant.price_set?.id ?? null
+        let priceSetId = priceSetIdOf(variant)
         if (!priceSetId) {
             if (plan.action === "remove") return { ok: true, action: "skipped", reason: `variant ${plan.item_code} has no prices` }
             const created = await pricing.createPriceSets({ prices: [] })
             priceSetId = created.id
             const link: any = scope.resolve(ContainerRegistrationKeys.LINK)
-            await link.create({ [Modules.PRODUCT]: { variant_id: variant.id }, [Modules.PRICING]: { price_set_id: priceSetId } })
+            try {
+                await link.create({ [Modules.PRODUCT]: { variant_id: variant.id }, [Modules.PRICING]: { price_set_id: priceSetId } })
+            } catch (err) {
+                // Unlinked, the new set belongs to nothing and would stay behind on every retry.
+                await pricing.deletePriceSets([created.id]).catch(() => undefined)
+                throw err
+            }
         }
         // The base price: this currency, no price list, no rules.
         const prices: any[] = await pricing.listPrices(
@@ -5358,7 +5373,7 @@ class ErpnextModuleService extends MedusaService({
                 const held = await this.storeHolds(scope, rest.client, codes)
                 for (const code of codes) {
                     const qty = sellableQty(binByCode.get(code) ?? null, safetyFor(safetyByCode.get(code), cfg.erpnext_safety_stock), held.get(code) ?? 0)
-                    const r = await this.writeStockLevel(scope, code, cfg.medusa_stock_location_id, qty)
+                    const r = await itemResult(() => this.writeStockLevel(scope, code, cfg.medusa_stock_location_id!, qty), describeError)
                     note(r, `stock ${code}`)
                     if (r?.ok && (r.action === "created" || r.action === "updated")) stock += 1
                 }
@@ -5402,7 +5417,7 @@ class ErpnextModuleService extends MedusaService({
                     for (const doc of Array.isArray(rows.data) ? rows.data : []) {
                         const plan = planItemPrice({ event: "on_update", doc, priceList, today, stockUom: stockUomOf.get(String(doc.item_code)) ?? null })
                         if (plan.action === "skip") continue
-                        const r = await this.applyVariantPrice(scope, plan)
+                        const r = await itemResult(() => this.applyVariantPrice(scope, plan), describeError)
                         note(r, `price ${plan.item_code}`)
                         if (r?.ok && (r.action === "created" || r.action === "updated" || r.action === "removed")) prices += 1
                     }
@@ -5844,7 +5859,8 @@ class ErpnextModuleService extends MedusaService({
         // sellable at the right level and price from its first pull.
         if (linksToRecord.length && mapping.medusa_entity === "product") {
             try {
-                await this.refreshStockAndPrices(args.container, linksToRecord.map((l) => l.erpnext_name))
+                const out = await this.refreshStockAndPrices(args.container, linksToRecord.map((l) => l.erpnext_name))
+                if (out.failed) console.warn(`[erpnext-pull] stock/price: ${out.failed} failed; ${out.notes.join("; ")}`)
             } catch (err: any) {
                 console.warn("[erpnext-pull] stock/price refresh failed:", describeError(err))
             }
@@ -6260,7 +6276,8 @@ class ErpnextModuleService extends MedusaService({
                     // a new product reads its price and stock itself.
                     if (outcome.created) {
                         try {
-                            await this.refreshStockAndPrices(scope, [body.name])
+                            const out = await this.refreshStockAndPrices(scope, [body.name])
+                            if (out.failed) console.warn(`[erpnext] stock/price for ${body.name}: ${out.notes.join("; ")}`)
                         } catch (err: any) {
                             console.warn("[erpnext] stock/price for a new product failed:", describeError(err))
                         }
